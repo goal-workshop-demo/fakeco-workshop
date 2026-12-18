@@ -2,7 +2,8 @@
 
 create() takes and returns the shape of the Anthropic Messages API, so a real provider can be put behind the same call later. What the scripted model
 "decides" comes from agents/policies.py; this module simulates the rest of a model call: token counts, latency, the context window, HTTP 429 with a
-retry, and a call that hangs. The only span it makes is the HTTP request to the provider, as an HTTP client library would.
+retry, and a call that hangs. Each call is a `chat <model>` span (GenAI semantic conventions) with the request and response model, the token usage and,
+when the call fails, error.type. Inside it is the HTTP request to the provider, as an HTTP client library would make it.
 """
 import asyncio, json, math, os, random, secrets
 
@@ -70,11 +71,33 @@ async def _post(status, seconds, error=None):
             telemetry.fail(sp, str(status), error)
 
 
-async def create(agent, system, messages, tools, decide, *, stall=False):
-    """One model call. `decide(system, messages, tools)` returns the content blocks of the answer.
-    stall: the provider never answers (the caller gives up and cancels). Raises ModelError when the request is rejected."""
-    in_tok = OVERHEAD_TOKENS.get(agent, 620) + max(1, len(jd(parts(messages))) // 4)
+async def create(agent, system, messages, tools, decide, *, stall=False, attrs=None):
+    """One model call, as a `chat <model>` span. `decide(system, messages, tools)` returns the content blocks of the answer.
+    stall: the provider never answers (the caller gives up and cancels). attrs: what the caller knows about the call (the conversation, the customer),
+    for the span. Raises ModelError when the request is rejected."""
     name = config.model_for(agent)
+    with telemetry.tracer().start_as_current_span(f"chat {name}", kind=SpanKind.CLIENT, attributes={
+            **(attrs or {}), "gen_ai.operation.name": "chat", "gen_ai.provider.name": config.PROVIDER, "gen_ai.agent.name": agent, "gen_ai.request.model": name,
+            "server.address": "api.anthropic.com", **SIMULATED}, record_exception=False, set_status_on_exception=False) as sp:
+        try:
+            reply = await _call(agent, name, system, messages, tools, decide, stall)
+        except ModelError as e:   # rejected before anything was generated: no usage to record
+            telemetry.fail(sp, e.error_type, str(e))
+            raise
+        except asyncio.CancelledError:   # the caller stopped waiting for the answer
+            telemetry.fail(sp, "CancelledError", f"the call to {name} was cancelled before it answered")
+            raise
+        except Exception as e:
+            telemetry.fail(sp, type(e).__name__, str(e))
+            raise
+        sp.set_attributes({"gen_ai.response.model": reply["model"], "gen_ai.response.id": reply["id"], "gen_ai.response.finish_reasons": [reply["stop_reason"]],
+                           "gen_ai.usage.input_tokens": reply["usage"]["input_tokens"], "gen_ai.usage.output_tokens": reply["usage"]["output_tokens"]})
+        return reply
+
+
+async def _call(agent, name, system, messages, tools, decide, stall):
+    """The simulated provider call of create(): the answer in the shape of the Messages API, or ModelError."""
+    in_tok = OVERHEAD_TOKENS.get(agent, 620) + max(1, len(jd(parts(messages))) // 4)
     if stall:
         await asyncio.Event().wait()
     if in_tok > config.CONTEXT_LIMIT_TOKENS:   # rejected before anything is generated
